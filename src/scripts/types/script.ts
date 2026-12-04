@@ -43,14 +43,17 @@ export interface QueueEntityEntry {
 }
 
 export interface GetFileInfoParams {
+	[key: string]: unknown;
 	trackId?: string | number;
 }
 
 export interface GetFileInfoBatchParams {
+	[key: string]: unknown;
 	trackIds?: string | number | Array<string | number>;
 }
 
 export interface DownloadInfo {
+	trackId?: string | number;
 	url: string;
 	urls: string[];
 	transport: string;
@@ -59,10 +62,12 @@ export interface DownloadInfo {
 }
 
 export interface FileInfoResult {
+	fileInfo?: DownloadInfo;
 	downloadInfo?: DownloadInfo;
 }
 
 export interface FileInfoBatchResult {
+	fileInfos?: DownloadInfo[];
 	downloadInfos?: DownloadInfo[];
 }
 

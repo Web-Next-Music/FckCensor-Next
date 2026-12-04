@@ -3,7 +3,6 @@ import { patchDownloadInfo } from "./playback-shared";
 import { installLocalTracks } from "./local-tracks";
 import type { PlaybackWindow } from "./types/script";
 import {
-	findWebpackModule,
 	createReplacementGuard,
 	createBoundedDiagnostics,
 } from "./playback-shared";
@@ -13,6 +12,7 @@ import { installAppContexts } from "./app-context";
 import { installTrackDuration } from "./track-duration";
 import { installTrackMetadataStore } from "./track-metadata-store";
 import { installTrackBadges } from "./track-badges";
+import { installWebpackPatch } from "./webpack-patches";
 
 import type { parseRemoteList } from "./remote-list";
 import type { TrackMetadataMap } from "./track-metadata";
@@ -44,7 +44,6 @@ export function createAddonRuntime(
 	let disposed = false;
 	let webpackGlobal: WebpackChunk;
 	let appRequire: WebpackRequire | undefined;
-	let fileInfoModule: { v: { prototype: FileInfoServiceProto } } | undefined;
 	const ADDON_PREFIX = "[FckCensor]";
 
 	try {
@@ -81,32 +80,10 @@ export function createAddonRuntime(
 		return null;
 	}
 
+	const fileInfoRequire = appRequire;
 	const contexts = installAppContexts(appRequire, webpackGlobal, target);
 
 	cleanup.add(() => contexts.dispose());
-
-	function isFileInfoModuleCandidate(
-		mod: unknown,
-	): mod is { v: { prototype: FileInfoServiceProto } } {
-		const proto = (mod as { v?: { prototype?: FileInfoServiceProto } })?.v
-			?.prototype;
-		return (
-			!!proto &&
-			typeof proto.getFileInfo === "function" &&
-			typeof proto.getFileInfoBatch === "function"
-		);
-	}
-
-	fileInfoModule =
-		findWebpackModule(appRequire, isFileInfoModuleCandidate) ?? undefined;
-
-	if (!fileInfoModule?.v) {
-		logger.error(
-			`${ADDON_PREFIX} FileInfo module not found, aborting. Wait for addon update.`,
-		);
-		cleanup.dispose();
-		return null;
-	}
 
 	let remoteTracks: Record<string, string> = {};
 
@@ -184,30 +161,61 @@ export function createAddonRuntime(
 		);
 	}
 
-	let fileInfo: FileInfoServiceProto;
-	try {
-		fileInfo = fileInfoModule.v.prototype;
-		void fileInfo.getFileInfo;
-		void fileInfo.getFileInfoBatch;
-	} catch (error) {
-		logger.error("[FckCensor] Failed to access prototype:", error);
-		cleanup.dispose();
-		return null;
-	}
 	return {
 		replaceFileInfo(replace, parallelBatch = false) {
-			if (!disposed)
-				cleanup.add(
-					installFileInfoReplacement(
-						fileInfo,
-						replace,
-						parallelBatch,
-						async (id) => {
-							await local.ready.catch(() => {});
-							return local.tracks.get(id)?.url ?? undefined;
-						},
-						(id) => getReplacement(remoteTracks, id),
-					),
+			if (disposed) return;
+			const patches = new Map<
+				FileInfoServiceProto,
+				{ shape: FileInfoResponseShape; dispose: () => void }
+			>();
+			cleanup.add(() => {
+				for (const patch of patches.values()) patch.dispose();
+				patches.clear();
+			});
+			cleanup.add(
+				installWebpackPatch(
+					fileInfoRequire,
+					webpackGlobal,
+					(source) =>
+						(source.includes("getFileInfo") &&
+							source.includes("getFileInfoBatch")) ||
+						source.includes("resources/v2/file-info"),
+					(mod, source) => {
+						if (disposed) return;
+						for (const [proto, shape] of discoverFileInfoServices(
+							mod,
+							source,
+						)) {
+							const existing = patches.get(proto);
+							if (
+								existing &&
+								(existing.shape === shape ||
+									shape !== "fileInfo")
+							)
+								continue;
+							existing?.dispose();
+							patches.delete(proto);
+							const dispose = installFileInfoReplacement(
+								proto,
+								replace,
+								parallelBatch,
+								async (id) => {
+									await local.ready.catch(() => {});
+									return (
+										local.tracks.get(id)?.url ?? undefined
+									);
+								},
+								(id) => getReplacement(remoteTracks, id),
+								shape,
+							);
+							patches.set(proto, { shape, dispose });
+						}
+					},
+				),
+			);
+			if (!patches.size)
+				logger.warn(
+					`${ADDON_PREFIX} FileInfo module not found yet; waiting for lazy chunks.`,
 				);
 		},
 		getReplacement: getReplaced,
@@ -242,13 +250,54 @@ export function createAddonRuntime(
 	};
 }
 
-function installFileInfoReplacement(
+export type FileInfoResponseShape = "downloadInfo" | "fileInfo";
+
+// source is the original factory source supplied by installWebpackPatch/factorySource.
+export function discoverFileInfoServices(
+	mod: unknown,
+	source: string,
+): Map<FileInfoServiceProto, FileInfoResponseShape> {
+	const services = new Map<FileInfoServiceProto, FileInfoResponseShape>();
+	const shape = source.includes("resources/v2/file-info")
+		? "fileInfo"
+		: "downloadInfo";
+	const exports: unknown[] = [mod];
+	if (mod && (typeof mod === "object" || typeof mod === "function")) {
+		for (const key of Reflect.ownKeys(mod)) {
+			try {
+				exports.push(Reflect.get(mod, key));
+			} catch {
+				// An unavailable export must not hide other services.
+			}
+		}
+	}
+	for (const value of exports) {
+		try {
+			if (typeof value !== "function") continue;
+			const proto = value.prototype as FileInfoServiceProto | undefined;
+			if (
+				proto &&
+				typeof proto.getFileInfo === "function" &&
+				typeof proto.getFileInfoBatch === "function"
+			)
+				services.set(proto, shape);
+		} catch {
+			// Ignore inaccessible prototypes and continue scanning exports.
+		}
+	}
+	return services;
+}
+
+export function installFileInfoReplacement(
 	proto: FileInfoServiceProto,
 	replace: TrackReplacement,
 	parallelBatch = false,
 	localUrl: (id: string) => Promise<string | undefined>,
 	remoteUrl: (id: string) => string | null,
+	responseShape: FileInfoResponseShape = "downloadInfo",
 ): () => void {
+	const batchShape =
+		responseShape === "fileInfo" ? "fileInfos" : "downloadInfos";
 	const cleanup = createCleanupStack();
 	const patch = createMethodPatcher(cleanup.add);
 	const report = createBoundedDiagnostics();
@@ -262,7 +311,9 @@ function installFileInfoReplacement(
 					const local = await localUrl(id);
 					const url = local ?? remoteUrl(id);
 					if (url) {
-						const downloadInfo = {} as DownloadInfo;
+						const downloadInfo = {
+							trackId: params.trackId,
+						} as DownloadInfo;
 						patchDownloadInfo(downloadInfo, url);
 						if (!local) {
 							try {
@@ -271,13 +322,13 @@ function installFileInfoReplacement(
 								report("getFileInfo replacement failed", error);
 							}
 						}
-						return { downloadInfo };
+						return { [responseShape]: downloadInfo };
 					}
 					const result = await original.call(this, params, options);
 					try {
 						const pending = replace(
 							String(params?.trackId),
-							result.downloadInfo,
+							result[responseShape],
 						);
 						if (pending) await pending;
 					} catch (error) {
@@ -301,18 +352,18 @@ function installFileInfoReplacement(
 						const downloadInfos = await Promise.all(
 							ids.map(async (id) => {
 								const result = await this.getFileInfo(
-									{ trackId: id },
+									{ ...params, trackId: id },
 									options,
 								);
-								return result.downloadInfo!;
+								return result[responseShape]!;
 							}),
 						);
-						return { downloadInfos };
+						return { [batchShape]: downloadInfos };
 					}
 					const result = await original.call(this, params, options);
 					try {
 						const ids = normalizeTrackIds(params?.trackIds);
-						const infos = result?.downloadInfos ?? [];
+						const infos = result?.[batchShape] ?? [];
 						if (parallelBatch) {
 							await Promise.all(
 								ids.map(async (id, i) => {
