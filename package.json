@@ -30,11 +30,11 @@
 			"connect": ["api.github.com", "raw.githubusercontent.com"]
 		}
 	},
-	"packageManager": "pnpm@12.11.2",
+	"packageManager": "pnpm@12.26.0",
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.15",
-		"@web-next-music/nmtools": "^5.0.0",
+		"@biomejs/biome": "^2.6.10",
+		"@web-next-music/nmtools": "^5.1.0",
 		"typescript": "^7.0.2",
-		"vitest": "^5.0.5"
+		"vitest": "^5.1.2"
 	}
 }
