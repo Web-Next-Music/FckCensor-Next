@@ -1,7 +1,7 @@
 {
 	"name": "fckcensor-next",
 	"addonName": "FckCensor Next",
-	"version": "2.1.0",
+	"version": "2.1.1",
 	"author": "Diramix",
 	"license": "ISC",
 	"scripts": {
